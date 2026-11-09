@@ -9,7 +9,7 @@ import { analyzeAdts, planChunks, probeDuration, sliceParts } from './aac.js';
 import { Gemini, ApiError, blobToBase64, isKeyError, fmtDur } from './gemini.js';
 import { transcriptionPrompt, revisionPrompt, continuationPrompt, langOf } from './prompts.js';
 import * as quota from './quota.js';
-import { paragraphsFromChunk, paragraphsFromRaw, completenessCheck, glossaryTerms, fmtTime, countWords, coverageWarnings } from './text.js';
+import { paragraphsFromChunk, paragraphsFromRaw, completenessCheck, glossaryTerms, fmtTime, countWords, coverageWarnings, addedTextWarnings } from './text.js';
 import { makeLight, canMakeLight } from './light.js';
 import { Groq, GROQ_MODEL, GROQ_MAX_BYTES, rawFromSegments, whisperLanguage, whisperPrompt, recordGroq, explainGroq } from './groq.js';
 import {
@@ -34,10 +34,6 @@ const GEN_CONFIG = { maxOutputTokens: 32768, thinkingLevel: 'low' };
 const MAX_INLINE_WAIT = 6 * 60_000;        // oltre questa attesa la lezione va "in attesa" e libera la coda
 const SWITCH_IF_WAIT = 2 * 60_000;         // se un modello va atteso più di così, si preferisce un altro libero
 const KEY_OFFLINE_PAUSE = 2 * 60_000;      // una chiave che non risponde (rete) si salta per 2 minuti
-// Revisione in background: disattivata dalla v18. Con background: true Google gira la richiesta a una
-// variante "-agent" del modello che non accetta audio. Resta solo la ripresa di eventuali richieste
-// rimaste in sospeso dalla v17.
-const PENDING_MAX_MS = 6 * 3600_000;
 
 /** Nessun modello disponibile adesso: la lezione si rimette in coda all'ora indicata. */
 export class BusyError extends Error {
@@ -53,8 +49,14 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
   signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Interrotto', 'AbortError')); }, { once: true });
 });
 
-function stripFences(t) {
-  return String(t || '').replace(/^\s*```[a-z]*\s*\n?/i, '').replace(/\n?```\s*$/, '').trim();
+/**
+ * Toglie l'eventuale ``` che avvolge tutta la risposta. Con { timed: true } (revisione, dove i blocchi
+ * di codice della dispensa sono legittimi) solo se subito dopo l'apertura c'è il primo [MM:SS].
+ */
+function stripFences(t, { timed = false } = {}) {
+  const s = String(t || '');
+  if (timed && !/^\s*```[a-z]*\s*\n\s*\[\d{1,3}:\d{2}/i.test(s)) return s.trim();
+  return s.replace(/^\s*```[a-z]*\s*\n?/i, '').replace(/\n?```\s*$/, '').trim();
 }
 
 function tailOf(chunk, chars = 450) {
@@ -250,6 +252,28 @@ async function runJob(id, ctx) {
       h.grefs = { ...(h.grefs || {}), [key]: refData };
     });
     return { uri: f.uri, mimeType: mime }; // tipo canonico, non quello restituito dal server
+  };
+
+  // ---- Dispensa del corso (facoltativa): le pagine del capitolo scelto, caricate su Google una volta
+  // per chiave e riusate per tutti i blocchi finché il file non scade.
+  let docBlob;          // undefined = non ancora cercata; null = non disponibile
+  let docOff = false;   // Google l'ha rifiutata: si continua senza
+  const docFor = async k => {
+    const pick = job.dispensa;
+    if (!pick || docOff) return null;
+    const key = quota.scoped('pdf', k.tag);
+    const cached = job.grefs?.[key];
+    if (cached?.uri && Date.now() - (cached.at || 0) < GEMINI_FILE_TTL) return { uri: cached.uri, mimeType: 'application/pdf' };
+    if (docBlob === undefined) {
+      try { docBlob = (await ctx.getDispensa?.(job)) || null; } catch (e) { docBlob = null; await log(`Dispensa non leggibile (${e.message})`); }
+      if (!docBlob) await log('Dispensa non disponibile su questo dispositivo né su Drive: rivedo senza');
+    }
+    if (!docBlob) return null;
+    const t0 = Date.now();
+    const f = await k.gemini.upload(docBlob, 'application/pdf', `${job.course} - dispensa pp. ${pick.from}-${pick.to}`);
+    await log(`Dispensa pp. ${pick.from}–${pick.to} (${mb(docBlob.size)}) inviata a Gemini in ${fmtDur(Date.now() - t0)}`);
+    job = await patch(j => { j.grefs = { ...(j.grefs || {}), [key]: { name: f.name, uri: f.uri, at: Date.now() } }; });
+    return { uri: f.uri, mimeType: 'application/pdf' };
   };
 
   /**
@@ -546,45 +570,35 @@ async function runJob(id, ctx) {
         const info = { chunk: i, total };
         const withAudio = !!settings.relisten;
         progress({ step: 'revise', ...info });
-        const prompt = revisionPrompt({
+        const promptFor = withDoc => revisionPrompt({
           raw: chunk.raw, course: job.course, glossary: glossaryText, index: i, total, lang,
           start: chunk.start, end: chunk.end, prevTail: i > 0 ? tailOf(job.chunks[i - 1]) : '',
           withAudio, range: chunk.mode === 'range' ? [chunk.start, chunk.end] : null,
+          dispensa: withDoc ? job.dispensa : null,
         });
-        // Revisione rimasta in corso su Google (app chiusa o telefono riavviato durante l'attesa):
-        // si riprende a chiedere il risultato invece di rimandare tutto da capo.
-        let resumed = null;
-        const pend = chunk.pendingRev;
-        const pendKey = pend && keys.find(k => k.tag === pend.keyTag && !deadKeys.has(k.tag));
-        if (pend && pendKey && Date.now() - pend.at < PENDING_MAX_MS && pend.raw === chunk.raw.length && (!strongOnly || pool.includes(pend.model))) {
-          progress({ step: 'revise', ...info, model: pend.model, reserve: pend.keyTag !== '' });
-          await log(`Blocco ${i + 1}: riprendo la revisione rimasta in corso su Google (${pend.model})`);
-          try {
-            const t = await pendKey.gemini.resumeInteraction(pend.id, 'Revisione');
-            gemini = pendKey.gemini;
-            resumed = { text: t, model: pend.model, ms: Date.now() - pend.at };
-          } catch (e) {
-            if (e.name === 'AbortError') throw e;
-            await log(`Blocco ${i + 1}: la revisione in corso non è recuperabile (${e.message}), la richiedo di nuovo`);
-          }
-        }
-        if (pend) job = await patch(j => { delete j.chunks[i].pendingRev; });
-        const { text, model, ms: revMs } = resumed || await runStep({
+        const docTokens = job.dispensa ? (job.dispensa.to - job.dispensa.from + 1) * 258 : 0;
+        const { text, model, ms: revMs } = await runStep({
           label: 'Revisione', candidates: chain.map(m => ({ model: m, kind: 'generate' })),
-          tokens: quota.estimateTokens(withAudio ? chunk.end - chunk.start : 0, prompt.length), info,
+          tokens: quota.estimateTokens(withAudio ? chunk.end - chunk.start : 0, promptFor(false).length) + docTokens, info,
           call: async c => {
             progress({ step: 'revise', ...info, model: c.model, reserve: c.key.tag !== '' });
-            try {
-              return await withLightFallback(async () => c.key.gemini.generate({ model: c.model, prompt, endpoint: strategy.revise.endpoint, label: 'Revisione', config: GEN_CONFIG, overloadRetries: 0,
-                audio: withAudio ? await audioFor(i, strategy.revise, c.key) : null,
-                onStarted: async id => { job = await patch(j => { j.chunks[i].pendingRev = { id, model: c.model, keyTag: c.key.tag, at: Date.now(), raw: chunk.raw.length }; }); },
-              }));
-            } finally {
-              if (job.chunks[i]?.pendingRev) job = await patch(j => { delete j.chunks[i].pendingRev; });
-            }
+            const ask = async document => c.key.gemini.generate({ model: c.model, prompt: promptFor(!!document), endpoint: strategy.revise.endpoint, label: 'Revisione', config: GEN_CONFIG, overloadRetries: 0,
+              document, audio: withAudio ? await audioFor(i, strategy.revise, c.key) : null });
+            return withLightFallback(async () => {
+              const document = await docFor(c.key);
+              try {
+                return await ask(document);
+              } catch (e) {
+                // Google rifiuta la richiesta con la dispensa: si rivede senza, invece di fermarsi.
+                if (!document || !isRequestShapeError(e)) throw e;
+                docOff = true;
+                await log(`Revisione: Google non accetta la dispensa (${e.message}), rivedo senza`);
+                return ask(null);
+              }
+            });
           },
         });
-        const revised = stripFences(text);
+        const revised = stripFences(text, { timed: true });
         if (!revised) throw new ApiError('La revisione è tornata vuota.', 500);
         const truncated = !!gemini.last?.truncated;
         const paragraphs = paragraphsFromChunk(revised, chunk.start, chunk.end);
@@ -593,10 +607,11 @@ async function runJob(id, ctx) {
         if (truncated) warns.push('La revisione si è interrotta prima della fine del blocco: la parte finale è solo nella versione grezza.');
         else if (check.warn) warns.push(check.warn);
         warns.push(...coverageWarnings(paragraphs, chunk.start, chunk.end, job.duration, chunk.raw));
+        if (job.dispensa && !docOff) warns.push(...addedTextWarnings(paragraphs, chunk.raw, job.duration));
         const warn = warns.join(' ') || null;
         if (warn) await log(`Blocco ${i + 1}: ${warn}`);
         await log(`Blocco ${i + 1}: rivisto con ${model}${lastKeyTag ? ' (chiave di riserva)' : ''} in ${fmtDur(revMs)}`);
-        job = await patch(j => { Object.assign(j.chunks[i], { revised, paragraphs, ratio: check.ratio, warn, reviseEngine: model }); delete j.chunks[i].pendingRev; });
+        job = await patch(j => { Object.assign(j.chunks[i], { revised, paragraphs, ratio: check.ratio, warn, reviseEngine: model }); });
       } else {
         job = await patch(j => { const c = j.chunks[i]; c.paragraphs = paragraphsFromRaw(c.raw || '', c.start); });
       }

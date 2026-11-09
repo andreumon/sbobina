@@ -11,8 +11,9 @@ import { guessMime, cleanForPlayback } from './aac.js';
 import { diagnose, describeStrategy, saveStrategy, resetStrategy, loadStrategy } from './strategy.js';
 import {
   fmtTime, lectureParagraphs, toMarkdown, safeFileName, countUncertain, toEditable, parseEditable, parseTime,
-  marksIn, resolveMark, dateFromName,
+  marksIn, resolveMark, dateFromName, splitParagraphs, richSegments, tableCells,
 } from './text.js';
+import * as dispensa from './dispensa.js';
 import { LANGS } from './prompts.js';
 import * as quota from './quota.js';
 import { Groq, explainGroq, groqUsage, GROQ_DAILY_SEC } from './groq.js';
@@ -233,6 +234,7 @@ async function openCourse(name, { push = true } = {}) {
   $('courseLang').innerHTML = langOptions(course?.lang || 'it');
   $('courseDrive').hidden = !course || !drive.configured;
   renderCourseFolder(course?.name);
+  renderCourseDoc(course);
   $('courseSave').textContent = course ? 'Salva modifiche' : 'Crea corso';
   $('courseDelete').hidden = !course;
   $('courseAddRec').hidden = !course;
@@ -272,6 +274,7 @@ $('courseForm').addEventListener('submit', async e => {
   if (oldName && oldName !== name) {
     const h = await store.kv.get(`dirHandle:${oldName}`);
     if (h) { await store.kv.set(`dirHandle:${name}`, h); await store.kv.del(`dirHandle:${oldName}`); }
+    await dispensa.renameLocal(oldName, name);
     for (const j of await store.listJobs()) if (j.course === oldName) await store.updateJob(j.id, x => { x.course = name; });
     const closed = new Set(store.device.get('closedFolders', []));
     if (closed.delete(oldName)) { closed.add(name); store.device.set('closedFolders', [...closed]); }
@@ -294,6 +297,7 @@ $('courseDelete').addEventListener('click', async () => {
   if (!confirm(msg)) return;
   settings = store.saveSettings({ courses: settings.courses.filter(c => c.name !== name) });
   await store.kv.del(`dirHandle:${name}`);
+  await dispensa.dropLocal(name);
   for (const j of await store.listJobs()) if (j.course === name) await store.updateJob(j.id, x => { x.course = ''; });
   show('home');
   history.pushState({ v: 'home' }, '');
@@ -304,6 +308,81 @@ $('courseDelete').addEventListener('click', async () => {
     drive.trashCourseFolderIfEmpty(name).catch(() => {});
   }
 });
+
+// ---- Dispensa del corso (un PDF): capitoli dai segnalibri, file su questo dispositivo e su Drive
+const courseInfo = name => settings.courses.find(c => c.name === name) || null;
+
+function saveCourseDoc(name, doc) {
+  const courses = settings.courses.map(c => {
+    if (c.name !== name) return c;
+    const { dispensa: _old, ...rest } = c;
+    return doc ? { ...rest, dispensa: doc } : rest;
+  });
+  settings = store.saveSettings({ courses });
+  sync.run();
+}
+
+async function renderCourseDoc(course) {
+  const box = $('courseDoc');
+  box.hidden = !course;
+  if (!course) return;
+  const doc = course.dispensa;
+  const local = doc ? !!(await dispensa.getLocal(course.name)) : false;
+  if (state.courseName !== course.name) return; // nel frattempo si è aperto un altro corso
+  $('courseDocState').innerHTML = doc
+    ? `<b>${esc(doc.name)}</b>: ${doc.pages} pagine, ${doc.chapters.length} capitoli. ${local ? 'Su questo dispositivo' : 'Non ancora su questo dispositivo'}${doc.driveId ? (local ? ' e su Drive.' : ': si scarica da Drive quando serve.') : (local ? '; non ancora su Drive.' : '.')}`
+    : 'Nessuna dispensa.';
+  $('courseDocPick').textContent = doc ? 'Sostituisci PDF' : 'Carica PDF';
+  $('courseDocClear').hidden = !doc;
+}
+
+$('courseDocPick').addEventListener('click', () => $('courseDocInput').click());
+$('courseDocInput').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  const name = state.courseName;
+  if (!file || !name) return;
+  $('courseDocState').textContent = 'Leggo i capitoli…';
+  try {
+    const lib = await dispensa.loadPdfLib();
+    const { pages, chapters } = await dispensa.readChapters(new Uint8Array(await file.arrayBuffer()), lib);
+    if (!chapters.length) { toast('Il PDF non ha i segnalibri dei capitoli: non posso dividerlo in capitoli.', 5000); renderCourseDoc(courseInfo(name)); return; }
+    const old = courseInfo(name)?.dispensa;
+    await dispensa.putLocal(name, file);
+    saveCourseDoc(name, { name: file.name, size: file.size, pages, chapters, at: Date.now() });
+    toast(`Dispensa caricata: ${chapters.length} capitoli`);
+    renderCourseDoc(courseInfo(name));
+    if (drive.connected) {
+      const parentId = await drive.courseFolder(name);
+      const f = await drive.uploadLarge(file, { name: file.name, mimeType: 'application/pdf', parentId });
+      if (old?.driveId) drive.trash(old.driveId).catch(() => {});
+      const cur = courseInfo(name)?.dispensa;
+      if (cur) saveCourseDoc(name, { ...cur, driveId: f.id });
+      renderCourseDoc(courseInfo(name));
+    }
+  } catch (err) {
+    console.warn(err);
+    toast(`Dispensa non caricata: ${err.message}`, 5000);
+    renderCourseDoc(courseInfo(name));
+  }
+});
+$('courseDocClear').addEventListener('click', async () => {
+  const name = state.courseName;
+  const doc = courseInfo(name)?.dispensa;
+  if (!doc || !confirm(`Togliere la dispensa "${doc.name}" dal corso? Le lezioni già sbobinate restano come sono.`)) return;
+  await dispensa.dropLocal(name);
+  saveCourseDoc(name, null);
+  if (doc.driveId && drive.connected) drive.trash(doc.driveId).catch(() => {});
+  renderCourseDoc(courseInfo(name));
+  toast('Dispensa tolta');
+});
+
+/** Opzioni del menù dei capitoli; preselezionato quello indicato (o nessuno). */
+const chapterOptions = (doc, sel) => '<option value="">Nessuno</option>' +
+  doc.chapters.map(c => `<option value="${c.n}"${c.n === sel ? ' selected' : ''}>${esc(dispensa.chapterLabel(c))}</option>`).join('');
+
+/** Capitolo dell'ultima lezione del corso che ne aveva uno (proposta per la prossima). */
+const lastChapter = async course => (await store.listJobs()).find(j => j.course === course && j.dispensa?.n)?.dispensa.n ?? null;
 
 async function renderCourseFolder(name) {
   const box = $('courseFolder');
@@ -447,6 +526,14 @@ function fillGlossary() {
   $('newCourseName').hidden = name !== '__new';
   const c = settings.courses.find(x => x.name === name);
   $('newGlossary').value = c?.glossary || '';
+  fillChapter(c);
+}
+
+async function fillChapter(c) {
+  const doc = c?.dispensa;
+  $('newChapterField').hidden = !doc;
+  if (!doc) { $('newChapter').innerHTML = ''; return; }
+  $('newChapter').innerHTML = chapterOptions(doc, await lastChapter(c.name));
 }
 $('newFiles').addEventListener('input', e => {
   const d = e.target.closest('.new-date');
@@ -500,8 +587,10 @@ $('newForm').addEventListener('submit', async e => {
       const recordedAt = dateVal ? new Date(`${dateVal}T12:00:00`).getTime() : (dateFromName(file.name).date || Date.now());
       const id = crypto.randomUUID();
       await store.putAudio(id, file);
+      const chapter = Number($('newChapter').value) || null;
       await store.putJob({
         id, title, course, glossary, recordedAt, createdAt: Date.now(),
+        ...(chapter && courseInfo(course)?.dispensa ? { dispensa: dispensa.chapterPick(courseInfo(course).dispensa, chapter) } : {}),
         fileName: file.name, mime: guessMime(file), size: file.size,
         origin: store.deviceId, hasLocalAudio: true, status: 'queued', chunks: [], log: [],
       });
@@ -596,6 +685,7 @@ async function runQueue() {
         settings: store.loadSettings(),
         signal: abort.signal,
         getAudio: j => sync.audio(j, p => onProgress({ id: j.id, step: 'fetch', progress: p })),
+        getDispensa: j => dispensa.pagesFor(j.course, courseInfo(j.course)?.dispensa, j.dispensa, drive),
         log: () => { if (state.jobId === job.id) renderStatus(); },
         onProgress,
         onChunkDone: j => { if (state.jobId === j.id) renderLecture(); sync.run(); },
@@ -833,17 +923,38 @@ document.querySelectorAll('#lecTabs [role="tab"]').forEach(t => t.addEventListen
   renderLecture();
 }));
 
-function highlight(text) {
-  // Testo con i punti da verificare cliccabili: ognuno ha il suo numero (data-k) nel paragrafo.
-  let out = '', last = 0;
+function highlight(text, from = 0, to = text.length) {
+  // Testo con i punti da verificare cliccabili: ognuno ha il suo numero (data-k) nel paragrafo,
+  // contato su tutto il paragrafo anche quando se ne disegna solo un pezzo.
+  let out = '', last = from;
   marksIn(text).forEach((m, k) => {
+    if (m.index < from || m.index >= to) return;
     out += esc(text.slice(last, m.index));
     const label = m.kind === 'unsure' ? `${esc(m.words)}${m.words ? ' ' : ''}[?]` : '[incomprensibile]';
     out += `<mark class="${m.kind}" data-k="${k}" role="button" tabindex="0" aria-label="Verifica: ${esc(m.words || 'passaggio incomprensibile')}">${label}</mark>`;
     last = m.end;
   });
-  out += esc(text.slice(last));
-  return out.replace(/^(Studente|Docente|Studentessa|Professore|Professoressa):/, '<b class="who">$1:</b>');
+  out += esc(text.slice(last, to));
+  // Rimandi alla dispensa «(vedi dispensa, p. 84, fig. 6.5)» in evidenza
+  out = out.replace(/\((?:vedi |cfr\.? )?(?:la )?dispensa,? p(?:ag)?\.[^)<]*\)/gi, m => `<span class="doc-ref">${m}</span>`);
+  return from === 0 ? out.replace(/^(Studente|Docente|Studentessa|Professore|Professoressa):/, '<b class="who">$1:</b>') : out;
+}
+
+/** Paragrafo: testo semplice, oppure (con la dispensa) testo con blocchi di codice e tabelle. */
+function paraHtml(p, i, ts) {
+  const segs = richSegments(p.text);
+  if (!segs.some(g => g.type !== 'text')) return `<p class="para" data-i="${i}">${ts}${highlight(p.text)}</p>`;
+  const body = segs.map((g, k) => {
+    if (g.type === 'code') return `<pre class="code"><code>${esc(g.body)}</code></pre>`;
+    if (g.type === 'table') {
+      const rows = g.body.split('\n').filter((_, k) => k !== 1).map(tableCells);
+      const [head, ...rest] = rows;
+      return `<div class="md-table"><table><thead><tr>${head.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rest.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+    }
+    return `<p>${k === 0 ? ts : ''}${highlight(p.text, g.start, g.end).trim().replace(/\n/g, '<br>')}</p>`;
+  }).join('');
+  // Il tempo sta nella prima riga di testo (come nei paragrafi normali), o da solo se si comincia con un blocco
+  return `<div class="para rich" data-i="${i}">${segs[0].type === 'text' ? '' : ts}${body}</div>`;
 }
 
 function renderTranscript(job) {
@@ -872,7 +983,7 @@ function renderTranscript(job) {
     }
     const ts = p.t !== null && p.t !== undefined
       ? `<button type="button" class="ts" data-t="${p.t}" aria-label="Ascolta da ${fmtTime(p.t, long)}">${fmtTime(p.t, long)}</button>` : '';
-    html += `<p class="para" data-i="${i}">${ts}${highlight(p.text)}</p>`;
+    html += paraHtml(p, i, ts);
   });
   art.innerHTML = html;
 
@@ -1030,7 +1141,8 @@ async function saveParagraph(i, text) {
   if (!job) return;
   const base = job.edited?.paragraphs?.map(p => ({ t: p.t, text: p.text })) || lectureParagraphs(job, 'revised').map(p => ({ t: p.t, text: p.text }));
   if (!base[i]) return;
-  const parts = String(text).replace(/\r/g, '').split(/\n\s*\n/).map(x => x.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
+  // A capo semplici diventano spazi, tranne nei paragrafi con blocchi di codice o tabelle
+  const parts = splitParagraphs(text).map(x => (richSegments(x).some(g => g.type !== 'text') ? x : x.replace(/\s*\n\s*/g, ' ')));
   base.splice(i, 1, ...parts.map((x, n) => ({ t: n === 0 ? base[i].t : null, text: x })));
   await store.updateJob(id, j => {
     // "partial": modifiche a singoli paragrafi, che non nascondono gli avvisi sui blocchi
@@ -1568,12 +1680,17 @@ const currentVersion = (j, label) => ({
   paragraphs: lectureParagraphs(j, 'revised').map(({ t, text }) => ({ t, text })),
 });
 
-async function startRedo(id, mode) {
+async function startRedo(id, mode, chapter) {
   if (!settings.apiKey) { toast('Manca la chiave API Gemini.'); return; }
   await store.updateJob(id, j => {
+    // Capitolo della dispensa scelto per la nuova revisione (undefined = il corso non ha dispensa)
+    if (chapter !== undefined) {
+      const pick = chapter && dispensa.chapterPick(courseInfo(j.course)?.dispensa, chapter);
+      if (pick) j.dispensa = pick; else delete j.dispensa;
+    }
     j.prevVersions = [currentVersion(j, 'prima della nuova revisione'), ...(j.prevVersions || [])].slice(0, 2);
     for (const c of j.chunks || []) {
-      if (typeof c.raw === 'string' && c.raw) { delete c.revised; delete c.paragraphs; delete c.warn; delete c.ratio; delete c.reviseEngine; delete c.pendingRev; }
+      if (typeof c.raw === 'string' && c.raw) { delete c.revised; delete c.paragraphs; delete c.warn; delete c.ratio; delete c.reviseEngine; }
     }
     delete j.edited;
     delete j.notice;
@@ -1740,6 +1857,8 @@ async function lectureAction(act, id, from = 'menu') {
           <label for="redoMode">Modelli</label>
           ${modeSelect('redoMode')}
           <p class="help">"Solo 3.8 e 3.7" aspetta che uno dei due sia libero; se dopo 30 minuti non lo è, si ferma e lascia il testo com'era.</p>
+          ${courseInfo(job.course)?.dispensa ? `<label for="redoChapter">Capitolo della dispensa</label>
+          <select id="redoChapter">${chapterOptions(courseInfo(job.course).dispensa, job.dispensa?.n ?? null)}</select>` : ''}
         </div>
         <button type="button" class="sheet-item" data-redo-go>Avvia la nuova revisione</button>
         <button type="button" class="sheet-item" data-close>Annulla</button>`, { id });
@@ -1891,9 +2010,10 @@ $('sheet').addEventListener('click', async e => {
   }
   if (e.target.closest('[data-redo-go]')) {
     const mode = $('redoMode').value;
+    const chapter = $('redoChapter') ? Number($('redoChapter').value) || null : undefined;
     store.device.set('reviewMode', mode);
     closeSheet();
-    await startRedo(id, mode);
+    await startRedo(id, mode, chapter);
     return;
   }
   const rs = e.target.closest('[data-restore]');

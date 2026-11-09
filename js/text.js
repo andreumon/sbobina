@@ -26,17 +26,84 @@ export function parseTime(str) {
 
 const TS_RE = /^\s*\[(\d{1,3}:\d{2}(?::\d{2})?)\]\s*/;
 
+// ---------------------------------------------------------------- Blocchi "ricchi" nel testo
+// Con la dispensa, un paragrafo può contenere un blocco di codice (```…```) o una tabella
+// Markdown (righe che iniziano con |). Una riga vuota dentro un blocco di codice non divide il paragrafo.
+
+const FENCE_RE = /^\s*```/;
+
+/** Testo → paragrafi, divisi dalle righe vuote che non stanno dentro un blocco di codice. */
+export function splitParagraphs(text) {
+  const out = [];
+  let cur = [], inCode = false;
+  for (const line of String(text || '').replace(/\r/g, '').split('\n')) {
+    if (FENCE_RE.test(line)) inCode = !inCode;
+    if (!inCode && !line.trim()) { if (cur.length) out.push(cur.join('\n').trim()); cur = []; continue; }
+    cur.push(line);
+  }
+  if (cur.length) out.push(cur.join('\n').trim());
+  return out.filter(Boolean);
+}
+
+/**
+ * Pezzi di un paragrafo: testo normale, blocchi di codice e tabelle, con la posizione nel testo
+ * (start/end) per tenere la numerazione dei punti da verificare.
+ * @returns {{type: 'text'|'code'|'table', start: number, end: number, body: string, lang?: string}[]}
+ */
+export function richSegments(text) {
+  const segs = [];
+  const lines = String(text || '').split('\n');
+  let pos = 0, i = 0, textStart = 0;
+  const flushText = upTo => { if (upTo > textStart && text.slice(textStart, upTo).trim()) segs.push({ type: 'text', start: textStart, end: upTo, body: text.slice(textStart, upTo) }); };
+  const isRow = l => /^\s*\|.*\|\s*$/.test(l);
+  const isSep = l => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
+  while (i < lines.length) {
+    const line = lines[i];
+    if (FENCE_RE.test(line)) {
+      let j = i + 1;
+      while (j < lines.length && !FENCE_RE.test(lines[j])) j++;
+      if (j < lines.length) {
+        const end = pos + lines.slice(i, j + 1).join('\n').length;
+        flushText(pos);
+        segs.push({ type: 'code', start: pos, end, lang: line.trim().slice(3).trim(), body: lines.slice(i + 1, j).join('\n') });
+        pos = end + 1; textStart = pos; i = j + 1;
+        continue;
+      }
+    }
+    if (isRow(line) && i + 1 < lines.length && isSep(lines[i + 1])) {
+      let j = i + 2;
+      while (j < lines.length && isRow(lines[j])) j++;
+      const end = pos + lines.slice(i, j).join('\n').length;
+      flushText(pos);
+      segs.push({ type: 'table', start: pos, end, body: lines.slice(i, j).join('\n') });
+      pos = end + 1; textStart = pos; i = j;
+      continue;
+    }
+    pos += line.length + 1; i++;
+  }
+  flushText(text.length);
+  return segs;
+}
+
+/** Celle di una riga di tabella Markdown. */
+export const tableCells = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+
+/** Nel .md blocchi e tabelle hanno una riga vuota prima e dopo, come vuole il Markdown. */
+const mdBody = text => {
+  const segs = richSegments(text);
+  return segs.some(g => g.type !== 'text') ? segs.map(g => text.slice(g.start, g.end).trim()).join('\n\n') : text;
+};
+
+/** "[12:30] testo": se il paragrafo inizia con un blocco, il tempo va su una riga a sé (Markdown valido). */
+const withTime = (stamp, text) => (/^\s*(```|\|)/.test(text) ? `${stamp}\n${text}` : `${stamp} ${text}`);
+
 /**
  * Converte il testo rivisto di un blocco (timestamp relativi all'inizio del blocco)
  * in paragrafi con tempo assoluto. Scarta timestamp impossibili o non crescenti.
  */
 export function paragraphsFromChunk(text, chunkStart, chunkEnd) {
   const len = chunkEnd - chunkStart;
-  const paras = String(text || '')
-    .replace(/\r/g, '')
-    .split(/\n\s*\n/)
-    .map(p => p.trim())
-    .filter(Boolean);
+  const paras = splitParagraphs(text);
   const out = [];
   let last = -1;
   for (const p of paras) {
@@ -157,7 +224,7 @@ export function toMarkdown(job, { timestamps = true, which = 'revised' } = {}) {
   const date = new Date(job.recordedAt || job.createdAt).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' });
   const meta = [job.course, date, job.duration ? `durata ${fmtTime(job.duration)}` : null].filter(Boolean).join(', ');
   const paras = lectureParagraphs(job, which).map(p =>
-    timestamps && p.t !== null && p.t !== undefined ? `[${fmtTime(p.t, longLecture)}] ${p.text}` : p.text);
+    timestamps && p.t !== null && p.t !== undefined ? withTime(`[${fmtTime(p.t, longLecture)}]`, mdBody(p.text)) : mdBody(p.text));
   return `# ${job.title}\n\n*${meta}*\n\n${paras.join('\n\n')}\n`;
 }
 
@@ -165,13 +232,13 @@ export function toMarkdown(job, { timestamps = true, which = 'revised' } = {}) {
 export function toEditable(job) {
   const long = (job.duration || 0) >= 3600;
   return lectureParagraphs(job, 'revised')
-    .map(p => (p.t !== null && p.t !== undefined ? `[${fmtTime(p.t, long)}] ${p.text}` : p.text))
+    .map(p => (p.t !== null && p.t !== undefined ? withTime(`[${fmtTime(p.t, long)}]`, p.text) : p.text))
     .join('\n\n');
 }
 
 /** Rilegge il testo modificato a mano (tempi assoluti). */
 export function parseEditable(text) {
-  return String(text || '').replace(/\r/g, '').split(/\n\s*\n/).map(p => p.trim()).filter(Boolean).map(p => {
+  return splitParagraphs(text).map(p => {
     const m = p.match(TS_RE);
     const t = m ? parseTime(m[1]) : null;
     return { t, text: m ? p.slice(m[0].length).trim() : p };
@@ -193,11 +260,6 @@ export function glossaryTerms(glossary) {
     .slice(0, 300);
 }
 
-/**
- * Cerca possibili parti mancanti nella revisione: intervalli tra due paragrafi molto più
- * lunghi di quanto servirebbe a pronunciare il primo (circa 150 parole al minuto), e un
- * finale di blocco senza testo. Restituisce frasi da mostrare all'utente.
- */
 /**
  * Parole del grezzo (con i tempi di Whisper) che cadono nell'intervallo [a, b] di secondi assoluti.
  * Ogni pezzo del grezzo occupa dal suo inizio per il tempo che serve a pronunciarlo (~2,5 parole
@@ -255,6 +317,33 @@ export function coverageWarnings(paragraphs, start, end, lectureDuration = end, 
   if (missing.length) out.push(`Parti probabilmente saltate dalla revisione: ${list(missing)}. Confronta con la scheda Grezza o ascolta.`);
   if (unsure.length) out.push(`Possibili parti non trascritte: ${list(unsure)}. Potrebbero essere pause o silenzi: ascolta per verificare.`);
   return out;
+}
+
+/**
+ * Con la dispensa: paragrafi che contengono molte parole assenti dal grezzo di Whisper (che la
+ * dispensa non l'ha vista) potrebbero essere frasi prese dalla dispensa e non dette a voce.
+ * Non si contano blocchi di codice, tabelle, formule e rimandi «(vedi dispensa, p. …)»: lì è
+ * normale che il testo non coincida con quello che Whisper ha sentito.
+ */
+export function addedTextWarnings(paragraphs, rawText, lectureDuration = 0) {
+  const norm = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const wordsOf = s => (norm(s).match(/[a-z]{5,}/g) || []);
+  const heard = new Set(wordsOf(String(rawText || '')).map(w => w.slice(0, 6)));
+  if (heard.size < 50) return [];
+  const long = lectureDuration >= 3600;
+  const flagged = [];
+  for (const p of paragraphs) {
+    const spoken = richSegments(p.text).filter(g => g.type === 'text').map(g => g.body).join(' ')
+      .replace(/\$\$[^$]*\$\$|\$[^$]*\$/g, ' ')
+      .replace(/\((?:vedi|cfr\.?)?\s*(?:la\s+)?dispensa[^)]*\)/gi, ' ');
+    const ws = wordsOf(spoken);
+    if (ws.length < 12) continue;
+    const unheard = ws.filter(w => !heard.has(w.slice(0, 6))).length;
+    if (unheard >= 10 && unheard / ws.length > 0.35 && p.t !== null && p.t !== undefined) flagged.push(`[${fmtTime(p.t, long || p.t >= 3600)}]`);
+  }
+  if (!flagged.length) return [];
+  const list = flagged.length > 4 ? `${flagged.slice(0, 4).join(', ')} e altri ${flagged.length - 4}` : flagged.join(', ');
+  return [`Frasi forse prese dalla dispensa e non dette a voce: ${list}. Confronta con la scheda Grezza o ascolta.`];
 }
 
 /**

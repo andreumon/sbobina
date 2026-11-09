@@ -245,6 +245,18 @@ body[data-screen="pane"] .sidebar { display: none; }
 }
 @media (min-width: 960px) { .transcript { padding-left: 5.2rem; font-size: 1.1rem; max-width: calc(68ch + 5.2rem); } }
 .para { position: relative; margin: 0 0 1.05em; padding: 2px 10px; margin-left: -10px; border-radius: 4px; transition: background-color 0.25s; }
+/* Paragrafi con blocchi di codice e tabelle (dalla dispensa) */
+.para.rich > p { margin: 0 0 0.5em; }
+.para.rich > p:last-child { margin-bottom: 0; }
+.para pre.code {
+  margin: 0.35em 0 0.6em; padding: 10px 12px; overflow-x: auto; border-radius: var(--radius);
+  background: var(--accent-soft); font: 0.86rem/1.45 ui-monospace, 'SFMono-Regular', Consolas, monospace; white-space: pre;
+}
+.para .md-table { overflow-x: auto; margin: 0.35em 0 0.6em; }
+.para .md-table table { border-collapse: collapse; font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+.para .md-table th, .para .md-table td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
+.para .md-table th { background: var(--accent-soft); font-weight: 600; }
+.doc-ref { color: var(--muted); font-style: italic; }
 .para.now { background: var(--now); box-shadow: inset 3px 0 0 var(--accent); }
 .para.flash { animation: flash 1.2s ease-out; }
 @keyframes flash { from { background: var(--accent-soft); } }

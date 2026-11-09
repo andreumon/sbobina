@@ -34,7 +34,7 @@ export function transcriptionPrompt({ course, glossary, range, lang = LANGS.it }
 }
 
 /** Revisione: punteggiatura, paragrafi, correzioni dal contesto, timestamp per paragrafo. */
-export function revisionPrompt({ raw, course, glossary, index, total, start, end, prevTail, withAudio, range, lang = LANGS.it }) {
+export function revisionPrompt({ raw, course, glossary, index, total, start, end, prevTail, withAudio, range, lang = LANGS.it, dispensa = null }) {
   const lenLabel = fmtMMSS(end - start);
   const lines = [
     `Sei un revisore di trascrizioni di lezioni universitarie${course ? ` (corso: "${course}")` : ''}.`,
@@ -65,13 +65,31 @@ export function revisionPrompt({ raw, course, glossary, index, total, start, end
     if (timedRaw) lines.push('   La trascrizione grezza ha già, all\'inizio di ogni pezzo, il tempo [MM:SS] misurato con precisione dall\'inizio del segmento: usalo come riferimento. Un tuo paragrafo inizia al tempo del pezzo grezzo in cui comincia (o poco dopo, se comincia a metà pezzo). Non copiare i tempi grezzi dentro il testo.');
   }
   if (glossary) lines.push('', `Termini tecnici del corso che possono comparire: ${glossary}.`);
+  if (dispensa) lines.push('', ...dispensaRules(dispensa));
   if (prevTail) {
     lines.push('', 'Il segmento precedente terminava così (NON ripeterlo, serve solo come contesto):', `«${prevTail}»`,
       'Se questo segmento inizia a metà frase, prosegui senza ripetere le parole già trascritte.');
   }
-  lines.push('', 'Rispondi SOLO con il testo rivisto: niente titoli, commenti, premesse o blocchi di codice.',
+  lines.push('', `Rispondi SOLO con il testo rivisto: niente titoli, commenti o premesse${dispensa ? ', e blocchi di codice solo come descritto per la dispensa' : ' e niente blocchi di codice'}.`,
     '', 'TRASCRIZIONE GREZZA:', '<<<', raw, '>>>');
   return lines.join('\n');
+}
+
+/**
+ * Regole per la dispensa del docente (pagine del capitolo in PDF). La dispensa è un riferimento,
+ * non una fonte: il testo resta quello detto, ma codice, sequenze, tabelle e formule lette o
+ * indicate dal docente si riportano come nella dispensa, e le figure con un rimando alla pagina.
+ */
+function dispensaRules({ title, from, to, nextTitle }) {
+  return [
+    `DISPENSA. Ricevi anche, in PDF, le pagine ${from}–${to} della dispensa del docente: il capitolo "${title}"${nextTitle ? ` e il successivo, "${nextTitle}"` : ''}. La prima pagina del PDF è la p. ${from} della dispensa; per i rimandi usa il numero stampato in testa alla pagina.`,
+    'Usala così:',
+    'a. È un riferimento, non una fonte. Serve per l\'ortografia di termini e nomi, per la notazione delle formule (usa gli stessi simboli della dispensa) e per il codice. Il testo resta quello DETTO: non aggiungere frasi, definizioni o spiegazioni della dispensa che il docente non pronuncia, non sostituire le sue parole con quelle della dispensa e non seguire l\'ordine della dispensa invece del suo.',
+    'b. Quando il docente legge, detta o mostra codice, comandi, risultati di Python, pseudocodice o sequenze di numeri e lettere che sono nella dispensa, riportali come blocco di codice Markdown (``` su una riga a sé prima e dopo), copiando dalla dispensa SOLO le righe che legge o mostra. Dentro un blocco niente righe vuote e niente [?]. Se quello che dice è diverso dalla dispensa (per esempio cambia i numeri dell\'esempio), vale quello che dice; se non sei sicuro, scrivi [?] subito dopo il blocco.',
+    'c. Quando legge una tabella della dispensa, riportala come tabella Markdown: righe che iniziano e finiscono con |, con la riga di separazione |---| dopo l\'intestazione, senza righe vuote.',
+    'd. Quando indica qualcosa ("questa", "ecco qua", "come vedete qui") e dalla dispensa si capisce cosa: se è codice, una formula o una tabella, riportala come sopra; se è una figura, un grafo o un diagramma, scrivi tra parentesi (vedi dispensa, p. N, fig. X.Y). Nessun altro rimando alla dispensa.',
+    'e. Blocchi e tabelle stanno dentro il paragrafo in cui il docente ne parla, su righe proprie, senza righe vuote prima o dopo: la riga vuota separa i paragrafi. Ogni paragrafo inizia con il suo tempo [MM:SS] e con parole dette.',
+  ];
 }
 
 /** Prosecuzione di una trascrizione che si è interrotta (risposta troncata). */

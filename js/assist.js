@@ -28,7 +28,12 @@ export function reviewModels(settings, mode = 'best') {
 
 export const INDEX_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
-const stripFences = t => String(t || '').replace(/^\s*```[a-z]*\s*\n?/i, '').replace(/\n?```\s*$/, '').trim();
+// Toglie il ``` che avvolge tutta la risposta (solo se la risposta comincia così: un paragrafo
+// può legittimamente finire con un blocco di codice della dispensa).
+const stripFences = t => {
+  const s = String(t || '');
+  return /^\s*```/.test(s) ? s.replace(/^\s*```[a-z]*\s*\n?/i, '').replace(/\n?```\s*$/, '').trim() : s.trim();
+};
 
 /** Prova i modelli in ordine, saltando quelli senza quota o sovraccarichi; registra l'uso. */
 async function tryModels(models, tokens, fn) {
@@ -139,6 +144,7 @@ export function rereviewPrompt({ job, settings, para, prev, next, raw, start, le
     '- Correggi le parole sbagliate (storpiature, omofoni, termini tecnici) e la punteggiatura.',
     '- Quando cambi il significato rispetto al testo attuale (una negazione, un numero, un nome, una parola diversa) o non sei sicuro, scrivi la tua versione seguita da [?]. Un passaggio che non si capisce diventa [incomprensibile].',
     '- Elimina intercalari ed esitazioni ripetute. Mantieni le etichette "Studente:" e "Docente:" se presenti. Formule in LaTeX tra $…$.',
+    /```|^\s*\|/m.test(para) ? '- I blocchi di codice (```) e le tabelle (righe con |) vengono dalla dispensa del docente: lasciali come sono, su righe proprie e senza righe vuote, salvo che l\'audio dica chiaramente altro.' : '',
     '- Niente tempo all\'inizio, niente commenti: rispondi solo con il testo del paragrafo.',
     glossary ? `Termini tecnici del corso che possono comparire: ${glossary}.` : '',
     prev ? `\nParagrafo precedente (solo contesto, NON riscriverlo): «${prev}»` : '',

@@ -116,6 +116,7 @@ Serve perché il tuo sito possa leggere e scrivere i file di Sbobina nel tuo Dri
 - **Dettagli**: *Dettagli* tra le azioni della lezione mostra, anche a lavoro finito, quali modelli hanno trascritto e rivisto ogni blocco, quanto è durata l'elaborazione e il registro completo.
 - **Corsi**: nell'elenco le lezioni sono raggruppate in cartelle, una per corso. *Nuovo corso* crea un corso con le sue parole chiave. *Parole chiave*, accanto al nome di un corso, apre la sua pagina: lì modifichi nome e parole chiave, aggiungi una registrazione già assegnata al corso o elimini il corso (le lezioni restano, in *Senza corso*). Dalla pagina di una lezione, *Sposta* la assegna a un altro corso; su Drive i file la seguono.
 - **Parole chiave**: aggiungi quelle che il modello sbaglia. Valgono anche per le lezioni del corso non ancora trascritte.
+- **Dispensa del corso**: nella pagina del corso, *Carica PDF* aggiunge la dispensa del docente (un PDF per corso, con i segnalibri dei capitoli, come quelli fatti con LaTeX). Quando carichi una lezione di quel corso scegli il **capitolo** (è proposto quello dell'ultima lezione): Gemini riceve, insieme alla revisione, le pagine di quel capitolo e del successivo. Le usa come riferimento: ortografia, notazione delle formule, codice e risultati di Python letti dal docente (riportati come blocchi di codice), tabelle (come tabelle), e un rimando *(vedi dispensa, p. N, fig. X.Y)* quando il docente indica una figura o un grafo. Il testo resta quello detto: se compaiono frasi che Whisper non ha sentito, Sbobina le segnala sopra il testo. Il PDF resta su quel dispositivo e, con Drive collegato, va nella cartella del corso: gli altri dispositivi lo scaricano la prima volta che serve. *Rivedi tutto* permette di cambiare capitolo. Se Google non accetta la dispensa, la revisione si fa senza e il registro lo dice. Per leggere il PDF l'app scarica una volta una libreria da circa mezzo MB (pdf-lib).
 - **Spazio**: una lezione da 90 minuti pesa circa 85 MB. Dalle impostazioni puoi togliere l'audio dal telefono: resta su Drive e torna quando premi play.
 
 ## Limiti da sapere
@@ -156,4 +157,5 @@ Serve perché il tuo sito possa leggere e scrivere i file di Sbobina nel tuo Dri
 | `js/config.js` | ID client di Google Drive (il tuo: non sovrascriverlo negli aggiornamenti) |
 | `js/drive.js`, `js/sync.js` | Login Google e sincronizzazione con Drive |
 | `js/text.js` | Tempi, paragrafi, controllo di completezza, Markdown |
+| `js/dispensa.js` | Dispensa del corso: capitoli dai segnalibri del PDF, pagine del capitolo, copia su Drive |
 | `sw.js`, `manifest.webmanifest` | App installabile, ricezione dei file condivisi, uso offline |

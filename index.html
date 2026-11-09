@@ -90,6 +90,11 @@
             <textarea id="newGlossary" rows="4" placeholder="verosimiglianza, stimatore di massima verosimiglianza, matrice di Fisher, bootstrap…"></textarea>
             <p class="help">Separati da virgole. Aiutano a riconoscere parole rare e restano salvati nel corso.</p>
           </div>
+          <div class="field" id="newChapterField" hidden>
+            <label for="newChapter">Capitolo della dispensa</label>
+            <select id="newChapter"></select>
+            <p class="help">A Gemini vanno le pagine del capitolo e del successivo. È proposto quello dell'ultima lezione.</p>
+          </div>
           <div class="form-actions">
             <button type="submit" class="primary" id="startBtn">Trascrivi</button>
             <button type="button" class="quiet" id="cancelNew">Annulla</button>
@@ -129,6 +134,16 @@
               <button type="button" class="quiet" id="courseFolderClear" hidden>Usa la cartella generale</button>
             </div>
             <p class="help">Vale solo su questo PC (Chrome o Edge). Con il salvataggio automatico attivo nelle impostazioni, ogni lezione completata del corso finisce qui.</p>
+          </div>
+          <div class="field" id="courseDoc" hidden>
+            <label>Dispensa (PDF)</label>
+            <p class="drive-state" id="courseDocState"></p>
+            <div class="row">
+              <button type="button" id="courseDocPick">Carica PDF</button>
+              <button type="button" class="quiet danger-text" id="courseDocClear" hidden>Togli dispensa</button>
+            </div>
+            <input type="file" id="courseDocInput" accept="application/pdf,.pdf" hidden>
+            <p class="help">Un PDF per corso, diviso nei capitoli dei suoi segnalibri. Quando carichi una lezione scegli il capitolo: a Gemini vanno le sue pagine e quelle del capitolo dopo, come riferimento per termini, formule, codice e tabelle. Il testo resta quello detto dal docente.</p>
           </div>
           <div class="form-actions">
             <button type="submit" class="primary" id="courseSave">Salva corso</button>
