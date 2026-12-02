@@ -138,6 +138,27 @@ export async function renameLocal(oldName, newName) {
   if (b) { await putLocal(newName, b); await dropLocal(oldName); }
 }
 
+/**
+ * Copia su Drive le dispense che sono su questo dispositivo ma non ancora su Drive (per esempio
+ * caricate quando Drive non era collegato): così gli altri dispositivi le trovano.
+ * onUploaded(corso, idDrive) salva l'id nelle impostazioni del corso.
+ */
+let uploading = null;
+export function uploadMissing(courses, drive, onUploaded) {
+  if (uploading || !drive?.connected) return uploading || Promise.resolve();
+  uploading = (async () => {
+    for (const c of courses || []) {
+      if (!c.dispensa || c.dispensa.driveId) continue;
+      const blob = await getLocal(c.name);
+      if (!blob) continue;
+      const parentId = await drive.courseFolder(c.name);
+      const f = await drive.uploadLarge(blob, { name: c.dispensa.name, mimeType: 'application/pdf', parentId });
+      await onUploaded(c.name, f.id);
+    }
+  })().finally(() => { uploading = null; });
+  return uploading;
+}
+
 /** Il PDF del corso: da questo dispositivo, altrimenti da Drive (e lo si tiene). */
 export async function pdfOf(course, info, drive) {
   const local = await getLocal(course);

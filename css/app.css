@@ -257,6 +257,7 @@ body[data-screen="pane"] .sidebar { display: none; }
 .para .md-table th, .para .md-table td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
 .para .md-table th { background: var(--accent-soft); font-weight: 600; }
 .doc-ref { color: var(--muted); font-style: italic; }
+.warn-text { color: var(--accent); font-weight: 600; }
 .para.now { background: var(--now); box-shadow: inset 3px 0 0 var(--accent); }
 .para.flash { animation: flash 1.2s ease-out; }
 @keyframes flash { from { background: var(--accent-soft); } }

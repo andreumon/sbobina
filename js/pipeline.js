@@ -256,18 +256,31 @@ async function runJob(id, ctx) {
 
   // ---- Dispensa del corso (facoltativa): le pagine del capitolo scelto, caricate su Google una volta
   // per chiave e riusate per tutti i blocchi finché il file non scade.
-  let docBlob;          // undefined = non ancora cercata; null = non disponibile
-  let docOff = false;   // Google l'ha rifiutata: si continua senza
+  let docBlob = null;   // pagine del capitolo, una volta trovate
+  let docOff = false;   // tolta dal corso o rifiutata da Google: si continua senza
+  const docUploaded = () => Object.entries(job.grefs || {}).some(([k, g]) => quota.baseModel(k) === 'pdf' && Date.now() - (g.at || 0) < GEMINI_FILE_TTL);
+  /**
+   * Prima della revisione le pagine della dispensa devono esserci. Se il PDF non è su questo
+   * dispositivo né su Drive, la lezione va "in attesa della dispensa" invece di essere rivista senza.
+   */
+  const needDoc = async (force = false) => {
+    if (!job.dispensa || docOff || docBlob || (!force && docUploaded())) return;
+    let got;
+    try { got = await ctx.getDispensa?.(job); } catch (e) { got = null; await log(`Dispensa non leggibile (${e.message})`); }
+    if (got === false) { docOff = true; await log('La dispensa è stata tolta dal corso: rivedo senza'); return; }
+    if (got) { docBlob = got; return; }
+    await log('Dispensa non disponibile su questo dispositivo né su Drive: la lezione aspetta la dispensa');
+    const err = new BusyError('In attesa della dispensa: il PDF non è su questo dispositivo né su Drive.', Date.now() + 15 * 60_000);
+    err.waitDoc = true;
+    throw err;
+  };
   const docFor = async k => {
     const pick = job.dispensa;
     if (!pick || docOff) return null;
     const key = quota.scoped('pdf', k.tag);
     const cached = job.grefs?.[key];
     if (cached?.uri && Date.now() - (cached.at || 0) < GEMINI_FILE_TTL) return { uri: cached.uri, mimeType: 'application/pdf' };
-    if (docBlob === undefined) {
-      try { docBlob = (await ctx.getDispensa?.(job)) || null; } catch (e) { docBlob = null; await log(`Dispensa non leggibile (${e.message})`); }
-      if (!docBlob) await log('Dispensa non disponibile su questo dispositivo né su Drive: rivedo senza');
-    }
+    if (!docBlob) await needDoc(true); // serve il file per caricarlo con quest'altra chiave
     if (!docBlob) return null;
     const t0 = Date.now();
     const f = await k.gemini.upload(docBlob, 'application/pdf', `${job.course} - dispensa pp. ${pick.from}-${pick.to}`);
@@ -348,10 +361,11 @@ async function runJob(id, ctx) {
   if (redo) await log(`Nuova revisione di tutto il testo ${strongOnly ? 'solo con gemini-3.8-flash e 3.7-flash (al massimo 30 minuti di attesa)' : 'con i modelli migliori disponibili'}`);
   const pastDeadline = t => strongOnly && redo.until && t > redo.until;
   const missing = new Set(); // modello@chiave che non esistono per quella chiave (404)
-  const waitFor = async (ms, info) => {
+  // reason: 'overload' (Google sovraccarico) o 'quota' (limiti gratuiti), per il messaggio all'utente
+  const waitFor = async (ms, info, reason = 'quota') => {
     const until = Date.now() + ms;
     while (Date.now() < until) {
-      progress({ ...info, step: 'quota', until });
+      progress({ ...info, step: 'quota', until, reason });
       await sleep(Math.min(5000, until - Date.now()), signal);
     }
   };
@@ -382,9 +396,12 @@ async function runJob(id, ctx) {
         const at = Math.min(...alive.map(c => Math.max(quota.availableAt(c.qid), offlineUntil.get(c.key.tag) || 0)));
         const wait = at - Date.now();
         if (pastDeadline(at)) throw new RedoExpired();
+        // Il primo modello a tornare libero dice perché si aspetta
+        const first = alive.reduce((a, c) => (quota.availableAt(c.qid) < quota.availableAt(a.qid) ? c : a));
+        const overload = quota.pauseReason(first.qid) === 'overload';
         if (wait <= MAX_INLINE_WAIT) {
-          await log(`${label}: tutti i modelli in pausa, riprovo tra ${Math.ceil(wait / 1000)} s`);
-          await waitFor(wait, info);
+          await log(`${label}: ${overload ? 'Google sovraccarico su tutti i modelli' : 'tutti i modelli in pausa'}, riprovo tra ${fmtDur(wait)}`);
+          await waitFor(wait, info, overload ? 'overload' : 'quota');
           continue;
         }
         // "Quota finita" se tutti i modelli/chiavi in fila hanno esaurito la quota giornaliera, non solo una pausa
@@ -450,7 +467,7 @@ async function runJob(id, ctx) {
         if (c.kind === 'overload') {
           // Il sovraccarico è del modello, sui server di Google, non della chiave: lo si salta per tutte.
           for (const k of keys) if (k !== pick.key) quota.onError(quota.scoped(pick.model, k.tag), e);
-          await log(`${label}: ${pick.model} sovraccarico${e.tookMs >= 5000 ? ` (risposto dopo ${fmtDur(e.tookMs)})` : ''}, lo salto per qualche minuto`);
+          await log(`${label}: ${pick.model} sovraccarico${e.tookMs >= 5000 ? ` (risposto dopo ${fmtDur(e.tookMs)})` : ''}, lo riprovo tra ${fmtDur(c.waitMs)}`);
           continue;
         }
         if (e instanceof ApiError && [403, 404].includes(e.status) && pick.model !== candidates[0].model) {
@@ -507,131 +524,150 @@ async function runJob(id, ctx) {
     }
   };
 
-  // ---- 2-4. Blocco per blocco
-  for (let i = 0; i < job.chunks.length; i++) {
-    if (signal?.aborted) throw new DOMException('Interrotto', 'AbortError');
+  // ---- 2. Trascrizione grezza di TUTTI i blocchi, poi 3. revisione blocco per blocco.
+  // Groq è veloce e quasi mai sovraccarico: così l'intera lezione grezza è pronta in pochi minuti,
+  // anche quando Gemini (revisione) fa aspettare.
+
+  /** Trascrizione letterale del blocco i (Whisper su Groq, o Gemini se Groq non c'è o non va). */
+  const transcribeChunk = async i => {
+    const chunk = job.chunks[i];
     const total = job.chunks.length;
-    let chunk = job.chunks[i];
-    const done = chunk.paragraphs && (chunk.revised || !settings.revise || !chunk.raw);
-    if (done) continue;
-    await patch(j => { j.heartbeat = Date.now(); });
-
-    try {
-      // Trascrizione letterale
-      if (typeof chunk.raw !== 'string') {
-        const secs = chunk.end - chunk.start;
-        const info = { chunk: i, total };
-        const range = chunk.mode === 'range' ? [chunk.start, chunk.end] : null;
-        // Senza Groq la trascrizione grezza la fanno gli stessi modelli della revisione.
-        // (gemini-3.5-transcribe non si usa più: nel piano gratuito accetta 10.000 token al minuto,
-        // mentre un blocco di 45 minuti ne vale circa 86.000, quindi verrebbe sempre rifiutato.)
-        const candidates = chain.map(model => ({ model, kind: 'generate' }));
-        progress({ step: 'transcribe', ...info });
-        let raw, engine;
-        if (groq && !groqOff && chunk.mode !== 'range') {
-          const r = await viaGroq(i, secs, info);
-          if (r) ({ raw, engine } = r);
-        }
-        if (raw === undefined) {
-          ({ text: raw, model: engine } = await runStep({
-            label: 'Trascrizione', candidates, tokens: quota.estimateTokens(secs), info,
-            call: async c => {
-              progress({ step: 'transcribe', ...info, model: c.model, reserve: c.key.tag !== '' });
-              if (c.kind === 'transcribe') {
-                return withLightFallback(async () => c.key.gemini.transcribe({ model: c.model, audio: await audioFor(i, strategy.transcribe, c.key), language: lang.codes, vocabulary: strategy.transcribe.vocab ? vocabulary : [], maxOutputTokens: 32768, overloadRetries: 0 }));
-              }
-              return withLightFallback(async () => c.key.gemini.generate({ model: c.model, audio: await audioFor(i, strategy.revise, c.key), endpoint: strategy.revise.endpoint, label: 'Trascrizione', config: GEN_CONFIG, overloadRetries: 0,
-                prompt: transcriptionPrompt({ course: job.course, glossary: glossaryText, range, lang }) }));
-            },
-          }));
-          raw = stripFences(raw);
-          // Risposta interrotta prima della fine dell'audio: si chiede il seguito.
-          for (let k = 0; gemini.last?.truncated && raw && k < 4; k++) {
-            await log(`Blocco ${i + 1}: trascrizione interrotta dopo ${countWords(raw)} parole, chiedo il seguito`);
-            const tail = raw.replace(/\s+/g, ' ').slice(-300);
-            const { text: more } = await runStep({
-              label: 'Trascrizione', candidates: chain.map(model => ({ model, kind: 'generate' })), tokens: quota.estimateTokens(secs), info,
-              call: async c => withLightFallback(async () => c.key.gemini.generate({ model: c.model, audio: await audioFor(i, strategy.revise, c.key), endpoint: strategy.revise.endpoint,
-                label: 'Trascrizione', config: GEN_CONFIG, overloadRetries: 0, prompt: continuationPrompt({ course: job.course, glossary: glossaryText, tail, lang }) })),
-            });
-            if (!stripFences(more)) break;
-            raw = `${raw}\n\n${stripFences(more)}`;
-          }
-        }
-        const words = countWords(raw);
-        await log(`Blocco ${i + 1}: trascritte ${words} parole in ${fmtTime(secs)} (${Math.round(words / Math.max(0.1, secs / 60))} al minuto) con ${engine}${lastKeyTag && !/Groq/.test(engine) ? ' (chiave di riserva)' : ''}`);
-        if (!raw) await log(`Blocco ${i + 1}: nessun parlato riconosciuto`);
-        job = await patch(j => { Object.assign(j.chunks[i], { raw, engine }); });
-        chunk = job.chunks[i];
-      }
-
-      // Revisione
-      if ((settings.revise || redo) && chunk.raw) {
-        const info = { chunk: i, total };
-        const withAudio = !!settings.relisten;
-        progress({ step: 'revise', ...info });
-        const promptFor = withDoc => revisionPrompt({
-          raw: chunk.raw, course: job.course, glossary: glossaryText, index: i, total, lang,
-          start: chunk.start, end: chunk.end, prevTail: i > 0 ? tailOf(job.chunks[i - 1]) : '',
-          withAudio, range: chunk.mode === 'range' ? [chunk.start, chunk.end] : null,
-          dispensa: withDoc ? job.dispensa : null,
-        });
-        const docTokens = job.dispensa ? (job.dispensa.to - job.dispensa.from + 1) * 258 : 0;
-        const { text, model, ms: revMs } = await runStep({
-          label: 'Revisione', candidates: chain.map(m => ({ model: m, kind: 'generate' })),
-          tokens: quota.estimateTokens(withAudio ? chunk.end - chunk.start : 0, promptFor(false).length) + docTokens, info,
-          call: async c => {
-            progress({ step: 'revise', ...info, model: c.model, reserve: c.key.tag !== '' });
-            const ask = async document => c.key.gemini.generate({ model: c.model, prompt: promptFor(!!document), endpoint: strategy.revise.endpoint, label: 'Revisione', config: GEN_CONFIG, overloadRetries: 0,
-              document, audio: withAudio ? await audioFor(i, strategy.revise, c.key) : null });
-            return withLightFallback(async () => {
-              const document = await docFor(c.key);
-              try {
-                return await ask(document);
-              } catch (e) {
-                // Google rifiuta la richiesta con la dispensa: si rivede senza, invece di fermarsi.
-                if (!document || !isRequestShapeError(e)) throw e;
-                docOff = true;
-                await log(`Revisione: Google non accetta la dispensa (${e.message}), rivedo senza`);
-                return ask(null);
-              }
-            });
-          },
-        });
-        const revised = stripFences(text, { timed: true });
-        if (!revised) throw new ApiError('La revisione è tornata vuota.', 500);
-        const truncated = !!gemini.last?.truncated;
-        const paragraphs = paragraphsFromChunk(revised, chunk.start, chunk.end);
-        const check = completenessCheck(chunk.raw, revised);
-        const warns = [];
-        if (truncated) warns.push('La revisione si è interrotta prima della fine del blocco: la parte finale è solo nella versione grezza.');
-        else if (check.warn) warns.push(check.warn);
-        warns.push(...coverageWarnings(paragraphs, chunk.start, chunk.end, job.duration, chunk.raw));
-        if (job.dispensa && !docOff) warns.push(...addedTextWarnings(paragraphs, chunk.raw, job.duration));
-        const warn = warns.join(' ') || null;
-        if (warn) await log(`Blocco ${i + 1}: ${warn}`);
-        await log(`Blocco ${i + 1}: rivisto con ${model}${lastKeyTag ? ' (chiave di riserva)' : ''} in ${fmtDur(revMs)}`);
-        job = await patch(j => { Object.assign(j.chunks[i], { revised, paragraphs, ratio: check.ratio, warn, reviseEngine: model }); });
-      } else {
-        job = await patch(j => { const c = j.chunks[i]; c.paragraphs = paragraphsFromRaw(c.raw || '', c.start); });
-      }
-    } catch (e) {
-      if (!diagnosed && (isRequestShapeError(e) || e.status === 413)) {
-        await runDiagnosis(e);
-        i = -1; // ricomincia dal primo blocco non completato (con l'eventuale nuova pianificazione)
-        continue;
-      }
-      throw e;
+    const secs = chunk.end - chunk.start;
+    const info = { chunk: i, total };
+    const range = chunk.mode === 'range' ? [chunk.start, chunk.end] : null;
+    // Senza Groq la trascrizione grezza la fanno gli stessi modelli della revisione.
+    // (gemini-3.5-transcribe non si usa più: nel piano gratuito accetta 10.000 token al minuto,
+    // mentre un blocco di 45 minuti ne vale circa 86.000, quindi verrebbe sempre rifiutato.)
+    const candidates = chain.map(model => ({ model, kind: 'generate' }));
+    progress({ step: 'transcribe', ...info });
+    let raw, engine;
+    if (groq && !groqOff && chunk.mode !== 'range') {
+      const r = await viaGroq(i, secs, info);
+      if (r) ({ raw, engine } = r);
     }
+    if (raw === undefined) {
+      ({ text: raw, model: engine } = await runStep({
+        label: 'Trascrizione', candidates, tokens: quota.estimateTokens(secs), info,
+        call: async c => {
+          progress({ step: 'transcribe', ...info, model: c.model, reserve: c.key.tag !== '' });
+          if (c.kind === 'transcribe') {
+            return withLightFallback(async () => c.key.gemini.transcribe({ model: c.model, audio: await audioFor(i, strategy.transcribe, c.key), language: lang.codes, vocabulary: strategy.transcribe.vocab ? vocabulary : [], maxOutputTokens: 32768, overloadRetries: 0 }));
+          }
+          return withLightFallback(async () => c.key.gemini.generate({ model: c.model, audio: await audioFor(i, strategy.revise, c.key), endpoint: strategy.revise.endpoint, label: 'Trascrizione', config: GEN_CONFIG, overloadRetries: 0,
+            prompt: transcriptionPrompt({ course: job.course, glossary: glossaryText, range, lang }) }));
+        },
+      }));
+      raw = stripFences(raw);
+      // Risposta interrotta prima della fine dell'audio: si chiede il seguito.
+      for (let k = 0; gemini.last?.truncated && raw && k < 4; k++) {
+        await log(`Blocco ${i + 1}: trascrizione interrotta dopo ${countWords(raw)} parole, chiedo il seguito`);
+        const tail = raw.replace(/\s+/g, ' ').slice(-300);
+        const { text: more } = await runStep({
+          label: 'Trascrizione', candidates: chain.map(model => ({ model, kind: 'generate' })), tokens: quota.estimateTokens(secs), info,
+          call: async c => withLightFallback(async () => c.key.gemini.generate({ model: c.model, audio: await audioFor(i, strategy.revise, c.key), endpoint: strategy.revise.endpoint,
+            label: 'Trascrizione', config: GEN_CONFIG, overloadRetries: 0, prompt: continuationPrompt({ course: job.course, glossary: glossaryText, tail, lang }) })),
+        });
+        if (!stripFences(more)) break;
+        raw = `${raw}\n\n${stripFences(more)}`;
+      }
+    }
+    const words = countWords(raw);
+    await log(`Blocco ${i + 1}: trascritte ${words} parole in ${fmtTime(secs)} (${Math.round(words / Math.max(0.1, secs / 60))} al minuto) con ${engine}${lastKeyTag && !/Groq/.test(engine) ? ' (chiave di riserva)' : ''}`);
+    if (!raw) await log(`Blocco ${i + 1}: nessun parlato riconosciuto`);
+    job = await patch(j => { Object.assign(j.chunks[i], { raw, engine }); });
+  };
 
-    // Pulizia dei file temporanei su Google per questo blocco
-    if (chunk.mode === 'slice' && job.chunks[i].grefs) {
+  /** Revisione del blocco i (o, senza revisione, i paragrafi dalla grezza). */
+  const reviseChunk = async i => {
+    const chunk = job.chunks[i];
+    const total = job.chunks.length;
+    if ((settings.revise || redo) && chunk.raw) {
+      const info = { chunk: i, total };
+      const withAudio = !!settings.relisten;
+      progress({ step: 'revise', ...info });
+      const promptFor = withDoc => revisionPrompt({
+        raw: chunk.raw, course: job.course, glossary: glossaryText, index: i, total, lang,
+        start: chunk.start, end: chunk.end, prevTail: i > 0 ? tailOf(job.chunks[i - 1]) : '',
+        withAudio, range: chunk.mode === 'range' ? [chunk.start, chunk.end] : null,
+        dispensa: withDoc ? job.dispensa : null,
+      });
+      await needDoc();
+      const docTokens = job.dispensa ? (job.dispensa.to - job.dispensa.from + 1) * 258 : 0;
+      const { text, model, ms: revMs } = await runStep({
+        label: 'Revisione', candidates: chain.map(m => ({ model: m, kind: 'generate' })),
+        tokens: quota.estimateTokens(withAudio ? chunk.end - chunk.start : 0, promptFor(false).length) + docTokens, info,
+        call: async c => {
+          progress({ step: 'revise', ...info, model: c.model, reserve: c.key.tag !== '' });
+          const ask = async document => c.key.gemini.generate({ model: c.model, prompt: promptFor(!!document), endpoint: strategy.revise.endpoint, label: 'Revisione', config: GEN_CONFIG, overloadRetries: 0,
+            document, audio: withAudio ? await audioFor(i, strategy.revise, c.key) : null });
+          return withLightFallback(async () => {
+            const document = await docFor(c.key);
+            try {
+              return await ask(document);
+            } catch (e) {
+              // Google rifiuta la richiesta con la dispensa: si rivede senza, invece di fermarsi.
+              if (!document || !isRequestShapeError(e)) throw e;
+              docOff = true;
+              await log(`Revisione: Google non accetta la dispensa (${e.message}), rivedo senza`);
+              return ask(null);
+            }
+          });
+        },
+      });
+      const revised = stripFences(text, { timed: true });
+      if (!revised) throw new ApiError('La revisione è tornata vuota.', 500);
+      const truncated = !!gemini.last?.truncated;
+      const paragraphs = paragraphsFromChunk(revised, chunk.start, chunk.end);
+      const check = completenessCheck(chunk.raw, revised);
+      const warns = [];
+      if (truncated) warns.push('La revisione si è interrotta prima della fine del blocco: la parte finale è solo nella versione grezza.');
+      else if (check.warn) warns.push(check.warn);
+      warns.push(...coverageWarnings(paragraphs, chunk.start, chunk.end, job.duration, chunk.raw));
+      if (job.dispensa && !docOff) warns.push(...addedTextWarnings(paragraphs, chunk.raw, job.duration));
+      const warn = warns.join(' ') || null;
+      if (warn) await log(`Blocco ${i + 1}: ${warn}`);
+      await log(`Blocco ${i + 1}: rivisto con ${model}${lastKeyTag ? ' (chiave di riserva)' : ''} in ${fmtDur(revMs)}`);
+      job = await patch(j => { Object.assign(j.chunks[i], { revised, paragraphs, ratio: check.ratio, warn, reviseEngine: model }); });
+    } else {
+      job = await patch(j => { const c = j.chunks[i]; c.paragraphs = paragraphsFromRaw(c.raw || '', c.start); });
+    }
+  };
+
+  /** Fine del blocco: file temporanei su Google e copie dell'audio in memoria non servono più. */
+  const closeChunk = async i => {
+    if (job.chunks[i].mode === 'slice' && job.chunks[i].grefs) {
       for (const [k, g] of Object.entries(job.chunks[i].grefs)) await dropRef(k, g);
       job = await patch(j => { delete j.chunks[i].grefs; delete j.chunks[i].gfile; });
     }
     wavCache.delete(i);
     lightCache.delete(i);
     ctx.onChunkDone?.(job, i);
+  };
+
+  const stillToDo = i => !(job.chunks[i].paragraphs && (job.chunks[i].revised || !settings.revise || !job.chunks[i].raw));
+  for (;;) {
+    try {
+      for (let i = 0; i < job.chunks.length; i++) {
+        if (signal?.aborted) throw new DOMException('Interrotto', 'AbortError');
+        if (typeof job.chunks[i].raw === 'string' || !stillToDo(i)) continue;
+        await patch(j => { j.heartbeat = Date.now(); });
+        await transcribeChunk(i);
+        ctx.onChunkDone?.(job, i); // la grezza si vede subito
+      }
+      for (let i = 0; i < job.chunks.length; i++) {
+        if (signal?.aborted) throw new DOMException('Interrotto', 'AbortError');
+        if (!stillToDo(i)) continue;
+        await patch(j => { j.heartbeat = Date.now(); });
+        await reviseChunk(i);
+        await closeChunk(i);
+      }
+      break;
+    } catch (e) {
+      // Richiesta rifiutata per la sua forma (formato, dimensione): autodiagnosi e si riparte
+      // dai blocchi non ancora completati, con la variante che funziona.
+      if (!diagnosed && (isRequestShapeError(e) || e.status === 413)) { await runDiagnosis(e); continue; }
+      throw e;
+    }
   }
 
   for (const [k, g] of Object.entries(job.grefs || {})) await dropRef(k, g);

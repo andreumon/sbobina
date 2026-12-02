@@ -16,7 +16,12 @@ export const KNOWN_LIMITS = {
   'gemini-3.7-flash': { rpm: 5, tpm: 250_000, rpd: 20 },
 };
 const DEFAULT_LIMITS = { rpm: 5, tpm: 250_000, rpd: null };
-const OVERLOAD_COOLDOWN = 5 * 60_000; // dopo un 503 il modello si ritenta solo dopo 5 minuti
+// Dopo un 503 il modello si ritenta dopo 5 minuti; se il sovraccarico continua, la pausa raddoppia
+// (5, 10, 20, 30 minuti). Google sembra contare anche le richieste rifiutate nella quota del giorno:
+// insistere ogni 5 minuti per ore la consuma senza ottenere niente.
+const OVERLOAD_COOLDOWN = 5 * 60_000;
+const OVERLOAD_MAX = 30 * 60_000;
+const OVERLOAD_FORGET = 60 * 60_000; // un sovraccarico più vecchio di un'ora non allunga la pausa
 
 const KEY = 'sbobina.quota';
 
@@ -85,6 +90,16 @@ export function isExhausted(model) {
   return !!e.exhausted || !!(lim.rpd && e.used >= lim.rpd);
 }
 
+/** Perché il modello è fermo: 'daily' (quota del giorno), 'overload' (Google sovraccarico), 'minute' o null. */
+export function pauseReason(model) {
+  const s = load();
+  const e = s.models[model];
+  if (!e) return null;
+  const lim = limitsOf(model, s);
+  if (e.exhausted || (lim.rpd && e.used >= lim.rpd)) return 'daily';
+  return e.cooldownUntil > now() ? e.pause || 'minute' : null;
+}
+
 /** Quando il modello tornerà disponibile (ms epoch). */
 export function availableAt(model) {
   const s = load();
@@ -125,6 +140,7 @@ export function record(model, tokens) {
   e.used += 1;
   e.calls.push({ t: now(), tokens });
   delete e.cooldownUntil;
+  delete e.overloads;
   save(s);
 }
 
@@ -173,12 +189,17 @@ export function onError(model, err) {
     } else {
       const waitMs = Number.isFinite(retryMs) ? retryMs + 1500 : 60_000;
       e.cooldownUntil = now() + waitMs;
+      e.pause = 'minute';
       e.minuteHits = (e.minuteHits || 0) + 1;
       out = { kind: 'minute', waitMs };
     }
   } else if ([500, 502, 503, 504].includes(err.status)) {
-    e.cooldownUntil = now() + OVERLOAD_COOLDOWN;
-    out = { kind: 'overload', waitMs: OVERLOAD_COOLDOWN };
+    e.overloads = now() - (e.lastOverload || 0) < OVERLOAD_FORGET ? (e.overloads || 0) + 1 : 1;
+    e.lastOverload = now();
+    const waitMs = Math.min(OVERLOAD_MAX, OVERLOAD_COOLDOWN * 2 ** (e.overloads - 1));
+    e.cooldownUntil = now() + waitMs;
+    e.pause = 'overload';
+    out = { kind: 'overload', waitMs };
   }
   save(s);
   return out;

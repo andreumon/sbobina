@@ -14,6 +14,7 @@ import {
   marksIn, resolveMark, dateFromName, splitParagraphs, richSegments, tableCells,
 } from './text.js';
 import * as dispensa from './dispensa.js';
+import { mp4ToAdts } from './mp4.js';
 import { LANGS } from './prompts.js';
 import * as quota from './quota.js';
 import { Groq, explainGroq, groqUsage, GROQ_DAILY_SEC } from './groq.js';
@@ -121,7 +122,7 @@ function stateLabel(job) {
     case 'running':
       return job.runner === store.deviceId ? { text: 'In coda', cls: '' } : { text: 'In elaborazione su un altro dispositivo', cls: '' };
     case 'paused': return { text: 'In pausa', cls: '' };
-    case 'waiting': return { text: job.waitDaily ? 'In attesa della quota di domani' : 'In attesa: Google è sovraccarico', cls: '' };
+    case 'waiting': return { text: job.waitDoc ? 'In attesa della dispensa' : job.waitDaily ? 'In attesa della quota di domani' : 'In attesa: Google è sovraccarico', cls: '' };
     case 'error': return { text: 'Interrotta', cls: 'err' };
     default: return null;
   }
@@ -322,6 +323,22 @@ function saveCourseDoc(name, doc) {
   sync.run();
 }
 
+/** Copia su Drive le dispense rimaste solo su questo dispositivo (Drive non collegato al caricamento, rete…). */
+function docsToDrive() {
+  return dispensa.uploadMissing(settings.courses, drive, async (name, driveId) => {
+    const cur = courseInfo(name)?.dispensa;
+    if (cur) saveCourseDoc(name, { ...cur, driveId });
+    if (state.view === 'course' && state.courseName === name) renderCourseDoc(courseInfo(name));
+  }).catch(e => console.warn('Dispensa non copiata su Drive', e));
+}
+
+/** Rimette in coda le lezioni in attesa della dispensa (appena arriva su Drive o su questo dispositivo). */
+async function requeueDocWaiters() {
+  const waiting = (await store.listJobs()).filter(j => j.status === 'waiting' && j.waitDoc && (!j.runner || j.runner === store.deviceId));
+  for (const j of waiting) await store.updateJob(j.id, x => { x.status = 'queued'; x.error = null; delete x.waitDoc; });
+  if (waiting.length) runQueue();
+}
+
 async function renderCourseDoc(course) {
   const box = $('courseDoc');
   box.hidden = !course;
@@ -330,7 +347,10 @@ async function renderCourseDoc(course) {
   const local = doc ? !!(await dispensa.getLocal(course.name)) : false;
   if (state.courseName !== course.name) return; // nel frattempo si è aperto un altro corso
   $('courseDocState').innerHTML = doc
-    ? `<b>${esc(doc.name)}</b>: ${doc.pages} pagine, ${doc.chapters.length} capitoli. ${local ? 'Su questo dispositivo' : 'Non ancora su questo dispositivo'}${doc.driveId ? (local ? ' e su Drive.' : ': si scarica da Drive quando serve.') : (local ? '; non ancora su Drive.' : '.')}`
+    ? `<b>${esc(doc.name)}</b>: ${doc.pages} pagine, ${doc.chapters.length} capitoli. ${local ? 'Su questo dispositivo' : 'Non su questo dispositivo'}${doc.driveId
+      ? (local ? ' e su Drive.' : ': si scarica da Drive quando serve.')
+      : (local ? `. <b class="warn-text">Non ancora su Drive</b>: ${drive.connected ? 'la sto caricando…' : 'collega Drive e la carico da sola, così la trovano anche gli altri dispositivi.'}`
+        : `. <b class="warn-text">Non è nemmeno su Drive</b>: aprila sul dispositivo dove l'hai caricata, con Drive collegato.`)}`
     : 'Nessuna dispensa.';
   $('courseDocPick').textContent = doc ? 'Sostituisci PDF' : 'Carica PDF';
   $('courseDocClear').hidden = !doc;
@@ -352,14 +372,9 @@ $('courseDocInput').addEventListener('change', async e => {
     saveCourseDoc(name, { name: file.name, size: file.size, pages, chapters, at: Date.now() });
     toast(`Dispensa caricata: ${chapters.length} capitoli`);
     renderCourseDoc(courseInfo(name));
-    if (drive.connected) {
-      const parentId = await drive.courseFolder(name);
-      const f = await drive.uploadLarge(file, { name: file.name, mimeType: 'application/pdf', parentId });
-      if (old?.driveId) drive.trash(old.driveId).catch(() => {});
-      const cur = courseInfo(name)?.dispensa;
-      if (cur) saveCourseDoc(name, { ...cur, driveId: f.id });
-      renderCourseDoc(courseInfo(name));
-    }
+    if (old?.driveId && drive.connected) drive.trash(old.driveId).catch(() => {});
+    requeueDocWaiters();
+    docsToDrive();
   } catch (err) {
     console.warn(err);
     toast(`Dispensa non caricata: ${err.message}`, 5000);
@@ -470,20 +485,39 @@ function looksAudio(f) {
   return /^audio\//.test(f.type) || /\.(aac|m4a|mp3|wav|ogg|oga|opus|webm|flac|mp4)$/i.test(f.name);
 }
 
-function addPending(items) {
+async function addPending(items) {
   const ok = items.filter(i => looksAudio(i.file));
   if (!ok.length) { if (items.length) toast('Questo file non sembra un audio.'); return; }
+  for (const item of ok) await prepareAudio(item);
   state.pending.push(...ok);
   renderNew();
   show('new');
   history.pushState({ v: 'new' }, '');
 }
 
-function defaultTitle(file) {
+/**
+ * Data della lezione (dal nome «… GG_MM», altrimenti dai metadati del MP4) e, per i MP4/M4A
+ * (Memo vocali, WhatsApp…), estrazione dell'AAC senza ricodifica: così il file prende il
+ * percorso completo (taglio nelle pause, Groq, audio leggero) come quelli del registratore.
+ */
+async function prepareAudio(item) {
+  const name = item.file.name;
+  item.date = dateFromName(name).date;
+  try {
+    const conv = await mp4ToAdts(item.file);
+    if (!conv) return;
+    item.file = new File([conv.blob], `${name.replace(/\.[^.]+$/, '')}.aac`, { type: 'audio/aac', lastModified: item.file.lastModified });
+    item.date = item.date || conv.createdAt;
+  } catch (e) {
+    console.warn('MP4 non convertito', e); // si usa il file com'è (percorso "non tagliabile")
+  }
+}
+
+function defaultTitle(file, date) {
   const base = dateFromName(file.name).title;
-  const generic = /^(registrazione|recording|rec|audio|voice|nota|record)?[\s\d\-–.:]*$/i.test(base);
+  const generic = /^(registrazione|recording|rec|audio|voice|nota|record|aud)?[\s\d\-–.:_]*(wa\d+)?$/i.test(base);
   if (!generic) return base;
-  const d = new Date(dateFromName(file.name).date || Date.now());
+  const d = new Date(date || Date.now());
   return `Lezione del ${d.toLocaleDateString('it-IT', { day: 'numeric', month: 'long' })}`;
 }
 
@@ -499,10 +533,10 @@ function renderNew() {
       <div class="field">
         <label for="nt${i}">Titolo</label>
         <div class="row">
-          <input id="nt${i}" data-i="${i}" class="new-title" value="${esc(defaultTitle(p.file))}">
-          <input type="date" id="nd${i}" data-i="${i}" class="new-date${dateFromName(p.file.name).date ? '' : ' needs-check'}" value="${dateInputValue(dateFromName(p.file.name).date)}" aria-label="Data della lezione">
+          <input id="nt${i}" data-i="${i}" class="new-title" value="${esc(defaultTitle(p.file, p.date))}">
+          <input type="date" id="nd${i}" data-i="${i}" class="new-date${p.date ? '' : ' needs-check'}" value="${dateInputValue(p.date)}" aria-label="Data della lezione">
         </div>
-        ${dateFromName(p.file.name).date ? '' : `<p class="help date-check" id="ndc${i}">Data non trovata nel nome del file: ho messo oggi, controllala. (Per averla in automatico, chiama la registrazione «MATERIA_TITOLO GG_MM».)</p>`}
+        ${p.date ? '' : `<p class="help date-check" id="ndc${i}">Data non trovata nel nome del file: ho messo oggi, controllala. (Per averla in automatico, chiama la registrazione «MATERIA_TITOLO GG_MM».)</p>`}
       </div>
     </div>`).join('');
   const sel = $('newCourse');
@@ -581,10 +615,10 @@ $('newForm').addEventListener('submit', async e => {
 
     const created = [];
     for (let i = 0; i < state.pending.length; i++) {
-      const { file, inboxId } = state.pending[i];
-      const title = document.querySelector(`.new-title[data-i="${i}"]`).value.trim() || defaultTitle(file);
+      const { file, inboxId, date } = state.pending[i];
+      const title = document.querySelector(`.new-title[data-i="${i}"]`).value.trim() || defaultTitle(file, date);
       const dateVal = document.querySelector(`.new-date[data-i="${i}"]`).value;
-      const recordedAt = dateVal ? new Date(`${dateVal}T12:00:00`).getTime() : (dateFromName(file.name).date || Date.now());
+      const recordedAt = dateVal ? new Date(`${dateVal}T12:00:00`).getTime() : (date || Date.now());
       const id = crypto.randomUUID();
       await store.putAudio(id, file);
       const chapter = Number($('newChapter').value) || null;
@@ -685,7 +719,8 @@ async function runQueue() {
         settings: store.loadSettings(),
         signal: abort.signal,
         getAudio: j => sync.audio(j, p => onProgress({ id: j.id, step: 'fetch', progress: p })),
-        getDispensa: j => dispensa.pagesFor(j.course, courseInfo(j.course)?.dispensa, j.dispensa, drive),
+        // false = il corso non ha più la dispensa (si rivede senza); null = PDF non raggiungibile (si aspetta)
+        getDispensa: j => (courseInfo(j.course)?.dispensa ? dispensa.pagesFor(j.course, courseInfo(j.course).dispensa, j.dispensa, drive) : false),
         log: () => { if (state.jobId === job.id) renderStatus(); },
         onProgress,
         onChunkDone: j => { if (state.jobId === j.id) renderLecture(); sync.run(); },
@@ -701,6 +736,7 @@ async function runQueue() {
         j.error = paused ? null : busy ? e.message : explainError(e);
         j.retryAt = busy ? e.retryAt : null;
         j.waitDaily = busy ? !!e.daily : false;
+        j.waitDoc = busy ? !!e.waitDoc : false;
         if (busy) j.runner = store.deviceId; else delete j.runner;
       });
       if (busy) scheduleWakeups();
@@ -729,7 +765,10 @@ function progressText(job, p) {
     case 'plan': return 'Analizzo l\'audio e cerco le pause…';
     case 'quota': {
       const left = Math.max(0, Math.round(((p.until || 0) - Date.now()) / 1000));
-      return `${part}rispetto i limiti gratuiti di Google, riprendo tra ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+      const t = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+      return p.reason === 'overload'
+        ? `${part}Google è sovraccarico su tutti i modelli, riprovo tra ${t}`
+        : `${part}rispetto i limiti gratuiti di Google, riprendo tra ${t}`;
     }
     case 'diagnose': return `Google ha rifiutato la richiesta: provo alcune varianti${p.label ? ` (${p.label})` : ''}…`;
     case 'convert': return `${part}preparo l'audio leggero ${Math.round((p.progress || 0) * 100)}%`;
@@ -868,14 +907,17 @@ function renderStatus(job) {
     } else if (job.status === 'waiting') {
       const at = new Date(job.retryAt || Date.now()).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
       const tomorrow = new Date(job.retryAt || 0).toDateString() !== new Date().toDateString();
-      text = job.waitDaily
-        ? `Quota gratuita di oggi esaurita su tutti i modelli. Riprendo da solo ${tomorrow ? 'domani ' : ''}alle ${at}, con l'app aperta.`
-        : `Google è sovraccarico. Riprovo da solo alle ${at}, con l'app aperta.`;
+      text = job.waitDoc
+        ? `In attesa della dispensa: il PDF di "${esc(job.course)}" non è su questo dispositivo né su Drive. Aprendo Sbobina sul dispositivo dove l'hai caricato, con Drive collegato, la copia va su Drive e qui la revisione riparte da sola.`
+        : job.waitDaily
+          ? `Quota gratuita di oggi esaurita su tutti i modelli. Riprendo da solo ${tomorrow ? 'domani ' : ''}alle ${at}, con l'app aperta.`
+          : `Google è sovraccarico. Riprovo da solo alle ${at}, con l'app aperta.`;
       if (job.redo?.mode === 'strong' && job.redo.until) {
         const until = new Date(job.redo.until).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
         text = `Nuova revisione solo con 3.8 e 3.7: entrambi occupati. Riprovo da solo alle ${at}, al massimo fino alle ${until}; poi il testo resta quello di prima.`;
       }
-      actions = '<button type="button" class="btn" data-run="resume">Riprova ora</button>';
+      actions = '<button type="button" class="btn" data-run="resume">Riprova ora</button>'
+        + (job.waitDoc ? '<button type="button" class="btn" data-run="nodoc">Rivedi senza dispensa</button>' : '');
     } else if (job.status === 'paused') {
       text = 'Elaborazione in pausa.';
       actions = '<button type="button" class="btn" data-run="resume">Riprendi</button>';
@@ -903,6 +945,11 @@ $('statusActions').addEventListener('click', async e => {
   const id = state.jobId;
   if (b.dataset.run === 'stop') state.runner?.abort.abort();
   else if (b.dataset.run === 'ok-notice') { await store.updateJob(id, j => { delete j.notice; }); renderLecture(); }
+  else if (b.dataset.run === 'nodoc') {
+    await store.updateJob(id, j => { delete j.dispensa; delete j.waitDoc; j.status = 'queued'; j.runner = store.deviceId; j.error = null; });
+    renderLecture();
+    runQueue();
+  }
   else {
     if (b.dataset.run === 'takeover' || b.dataset.run === 'resume') {
       if (!drive.connected && drive.configured && !(await store.getAudio(id))) {
@@ -2339,7 +2386,11 @@ async function connectAndSync() {
   renderSyncState();
 }
 
-store.on('sync', () => { renderSyncState(); if (state.view === 'settings') renderDriveState(); });
+store.on('sync', st => {
+  renderSyncState();
+  if (state.view === 'settings') renderDriveState();
+  if (st === 'ok') docsToDrive();
+});
 store.on('job', job => {
   refreshList();
   if (job.id === state.jobId && !state.editing && !state.pedit && state.view === 'lecture') {
@@ -2360,6 +2411,7 @@ store.on('settings', ({ settings: s, fromRemote }) => {
   settings = s;
   if (fromRemote && state.view === 'settings' && !document.activeElement?.closest('#settingsForm')) renderSettings();
   renderSyncState();
+  if (fromRemote) requeueDocWaiters(); // una dispensa appena arrivata su Drive sblocca le lezioni in attesa
   if (hasKey(s)) runQueue();
 });
 drive.onChange(renderSyncState);

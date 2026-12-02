@@ -119,11 +119,24 @@ export function paragraphsFromChunk(text, chunkStart, chunkEnd) {
         if (abs !== null && abs >= last) { t = Math.min(abs, chunkEnd); last = t; }
       }
     }
+    body = dropInnerTimes(body);
     if (!body) continue;
     if (!out.length && t === null) t = chunkStart;
     out.push({ t, text: body });
   }
   return out;
+}
+
+/** Toglie i tempi [MM:SS] che il modello a volte lascia in mezzo a un paragrafo (non nei blocchi di codice). */
+function dropInnerTimes(text) {
+  let out = '', last = 0;
+  for (const g of richSegments(text)) {
+    out += text.slice(last, g.start);
+    const part = text.slice(g.start, g.end);
+    out += g.type === 'text' ? part.replace(/\s*\[\d{1,3}:\d{2}(?::\d{2})?\](?=\s|$)/g, '') : part;
+    last = g.end;
+  }
+  return (out + text.slice(last)).trim();
 }
 
 /**
